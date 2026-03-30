@@ -1,4 +1,5 @@
 import gqa_decode
+import csv
 import torch
 import numpy as np
 import math
@@ -24,6 +25,12 @@ NUM_PROCESSORS = 132    # number of processors
 MAX_NUM_PAGES = 65536 // PAGE_SIZE
 
 ENABLE_TIMINGS = True
+TIMING_CLOCK_RATE_MHZ = 1800
+
+PARTIAL_LOAD_BYTES = 2 * PAGE_SIZE // 8 * D * 2
+REDUCTION_LOAD_BYTES = 16 * D * 4 + 16 * 4
+FINAL_STORE_BYTES = 16 * D * 2
+SCRATCH_STORE_BYTES = 16 * D * 4 + 16 * 4
 
 def init_arguments(seq_lengths: List[int], new_tokens: int, q_heads: int=16):
 
@@ -137,6 +144,146 @@ def run_gqa_torch(Q, K_cache, V_cache, Lengths, Table):
         ).transpose(1, 2)
     return O
 
+def save_estimated_bandwidth_chart(Timings, Instructions, bin_width_us=0.25, name=None):
+    timings_us = Timings.float().cpu().numpy() / TIMING_CLOCK_RATE_MHZ
+    instructions = Instructions.cpu().numpy()
+
+    valid_end_times = timings_us[:, :, 63]
+    max_time_us = float(valid_end_times.max()) if valid_end_times.size else 0.0
+    if max_time_us <= 0:
+        print("Skipping bandwidth plot: no valid timing data.")
+        return
+
+    num_bins = max(1, int(np.ceil(max_time_us / bin_width_us)))
+    bin_edges = np.linspace(0.0, num_bins * bin_width_us, num_bins + 1)
+    bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+    load_bw_gbps = np.zeros(num_bins, dtype=np.float64)
+    store_bw_gbps = np.zeros(num_bins, dtype=np.float64)
+    total_load_bytes = np.zeros(num_bins, dtype=np.float64)
+    total_store_bytes = np.zeros(num_bins, dtype=np.float64)
+    task_rows = []
+
+    for proc in range(instructions.shape[0]):
+        for instr in range(instructions.shape[1]):
+            opcode = int(instructions[proc, instr, 0])
+            if opcode not in (1, 2):
+                continue
+
+            start_time = float(timings_us[proc, instr, 0])
+            end_time = float(timings_us[proc, instr, 63])
+            if start_time <= 0 or end_time <= start_time:
+                continue
+
+            duration = end_time - start_time
+            load_bytes = 0.0
+            event_bytes = PARTIAL_LOAD_BYTES if opcode == 1 else REDUCTION_LOAD_BYTES
+            for event_id in range(32, 56):
+                event_time = float(timings_us[proc, instr, event_id])
+                if event_time <= 0:
+                    continue
+                load_bytes += event_bytes
+
+            if opcode == 1:
+                dst = int(instructions[proc, instr, 2])
+            else:
+                dst = int(instructions[proc, instr, 3])
+            store_bytes = FINAL_STORE_BYTES if dst >= 0 else SCRATCH_STORE_BYTES
+
+            start_bin = max(0, int(np.floor(start_time / bin_width_us)))
+            end_bin = min(num_bins - 1, int(np.floor((end_time - 1e-12) / bin_width_us)))
+
+            for bin_idx in range(start_bin, end_bin + 1):
+                overlap_start = max(start_time, bin_edges[bin_idx])
+                overlap_end = min(end_time, bin_edges[bin_idx + 1])
+                overlap = max(0.0, overlap_end - overlap_start)
+                if overlap > 0:
+                    frac = overlap / duration
+                    total_load_bytes[bin_idx] += load_bytes * frac
+                    total_store_bytes[bin_idx] += store_bytes * frac
+                    load_bw_gbps[bin_idx] += (load_bytes / duration) / 1e3
+                    store_bw_gbps[bin_idx] += (store_bytes / duration) / 1e3
+
+            task_rows.append({
+                "proc": proc,
+                "instr": instr,
+                "opcode": opcode,
+                "start_time_us": start_time,
+                "end_time_us": end_time,
+                "duration_us": duration,
+                "load_bytes": load_bytes,
+                "store_bytes": store_bytes,
+                "load_bw_gbps": (load_bytes / duration) / 1e3,
+                "store_bw_gbps": (store_bytes / duration) / 1e3,
+                "total_bw_gbps": ((load_bytes + store_bytes) / duration) / 1e3,
+            })
+
+    total_bw_gbps = load_bw_gbps + store_bw_gbps
+
+    fig, ax = plt.subplots(figsize=(15, 4), dpi=200)
+    ax.plot(bin_centers, total_bw_gbps, color="#1f3c88", linewidth=1.8, label="Total")
+    ax.plot(bin_centers, load_bw_gbps, color="#1F01B9", linewidth=1.2, alpha=0.9, label="Load")
+    ax.plot(bin_centers, store_bw_gbps, color="#E07A5F", linewidth=1.2, alpha=0.9, label="Store")
+    ax.fill_between(bin_centers, total_bw_gbps, color="#1f3c88", alpha=0.12)
+    ax.set_xlabel("Time (microseconds)")
+    ax.set_ylabel("Estimated Aggregate BW (GB/s)")
+    ax.set_title("Estimated Aggregate Memory Bandwidth from ThunderGQA Timings")
+    ax.grid(alpha=0.2, linewidth=0.5)
+    ax.legend()
+    plt.tight_layout()
+    timestamp = int(time.time())
+    if name is not None:
+        plt.savefig(f'bandwidth_{name}_{timestamp}.png', dpi=200)
+        csv_name = f'bandwidth_{name}_{timestamp}.csv'
+        events_name = f'bandwidth_events_{name}_{timestamp}.csv'
+    else:
+        plt.savefig(f'bandwidth_{timestamp}.png', dpi=200)
+        csv_name = f'bandwidth_{timestamp}.csv'
+        events_name = f'bandwidth_events_{timestamp}.csv'
+    plt.close(fig)
+
+    with open(csv_name, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["time_us", "load_bw_gbps", "store_bw_gbps", "total_bw_gbps", "load_bytes", "store_bytes"])
+        for idx in range(num_bins):
+            writer.writerow([
+                float(bin_centers[idx]),
+                float(load_bw_gbps[idx]),
+                float(store_bw_gbps[idx]),
+                float(total_bw_gbps[idx]),
+                float(total_load_bytes[idx]),
+                float(total_store_bytes[idx]),
+            ])
+
+    with open(events_name, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "proc",
+            "instr",
+            "opcode",
+            "start_time_us",
+            "end_time_us",
+            "duration_us",
+            "load_bytes",
+            "store_bytes",
+            "load_bw_gbps",
+            "store_bw_gbps",
+            "total_bw_gbps",
+        ])
+        for row in task_rows:
+            writer.writerow([
+                row["proc"],
+                row["instr"],
+                row["opcode"],
+                row["start_time_us"],
+                row["end_time_us"],
+                row["duration_us"],
+                row["load_bytes"],
+                row["store_bytes"],
+                row["load_bw_gbps"],
+                row["store_bw_gbps"],
+                row["total_bw_gbps"],
+            ])
+
 def main(seq_lengths, new_tokens, q_heads=16):
     print(f' ----------- starting seq_lengths: {seq_lengths} new_tokens: {new_tokens} q_heads: {q_heads} -----------')
     seq_lengths = sorted(seq_lengths)
@@ -153,10 +300,11 @@ def main(seq_lengths, new_tokens, q_heads=16):
     print(f"Time per iter: {time_per_iter*1000} ms")
 
     save_gantt_chart(Timings, Instructions, name='new')
+    save_estimated_bandwidth_chart(Timings, Instructions, name='new')
 
 if __name__ == "__main__":
-    main([4641,45118,1730,1696], 4, 8)
-    # main([65536], 1, 8)
+    # main([4641,45118,1730,1696], 4, 8)
+    main([65536], 1, 8)
     # main([512]*64, 2, 8)
     # main([4096]*132, 4, 8)
     # main([871,568,711,329,617,1015,348,978,543,837,650,1020,924,679,560,497,650,406,381,423,511,423,569,943,645,820,829,883,937,765,711,847,722,546,519,279,516,315,664,845,850,546,670,871,527,329,446,764,582,1011,453,655,532,985,1019,810,317,305,949,317,669,768,530,349], 4, 8)
