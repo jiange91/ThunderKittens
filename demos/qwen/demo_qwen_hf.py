@@ -136,7 +136,7 @@ def load_model_from_checkpoint(model_type: str,
     model_config = OmegaConf.load(model_config_path)
 
     # Load initial transformer model
-    model_config.model.pretrained_model_name_or_path = "Qwen/Qwen2.5-7B-Instruct"
+    model_config.model.pretrained_model_name_or_path = "Qwen/Qwen3-1.7B"
     # breakpoint()
     model_loader = get_pretrained_loader(**model_config.model, 
                                          huggingface_token=huggingface_token)

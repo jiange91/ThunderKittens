@@ -1,7 +1,7 @@
 name: llama
 model:
-  pretrained_model_name_or_path: 'meta-llama/Meta-Llama-3.1-8B'  
-  cache_dir: '/scratch/' # UPDATE TO YOUR CACHE DIR
+  pretrained_model_name_or_path: 'Qwen/Qwen3-8B'
+  cache_dir: '/workspace/.cache/hf_cache/hub/' # UPDATE TO YOUR CACHE DIR
   return_dict: true
   load_in_8bit: false
   load_in_4bit: false
