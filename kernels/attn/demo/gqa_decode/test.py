@@ -4,6 +4,8 @@ import numpy as np
 import math
 import heapq
 import time
+import statistics
+import argparse
 from dataclasses import dataclass, field
 from typing import List, Tuple, Dict
 import matplotlib.pyplot as plt
@@ -25,6 +27,49 @@ MAX_NUM_PAGES = 65536 // PAGE_SIZE
 
 ENABLE_TIMINGS = True
 
+
+def _time_ms(fn):
+    t0 = time.perf_counter()
+    result = fn()
+    t1 = time.perf_counter()
+    return result, (t1 - t0) * 1000.0
+
+
+def _build_schedule_components(seq_lengths, new_tokens, q_heads=16):
+    processor_assignments = [max(math.floor(s / sum(seq_lengths) * NUM_PROCESSORS), 1) for s in seq_lengths]
+    while sum(processor_assignments) < NUM_PROCESSORS:
+        min_idx = processor_assignments.index(max(processor_assignments))
+        processor_assignments[min_idx] += 1
+
+    new_tokens_for_estimate = new_tokens if q_heads == 16 else new_tokens // 2
+    processor_assignments = sorted(
+        [
+            (estimate_schedule_length(p, new_tokens_for_estimate, s), p, s, i)
+            for i, (p, s) in enumerate(zip(processor_assignments, seq_lengths))
+        ]
+    )
+
+    while len(seq_lengths) > 1:
+        best, worst = processor_assignments[0], processor_assignments[-1]
+        if best[1] - 1 == 0:
+            break
+        new_t0 = estimate_schedule_length(best[1] - 1, new_tokens_for_estimate, best[2])
+        new_tn1 = estimate_schedule_length(worst[1] + 1, new_tokens_for_estimate, worst[2])
+        new_time = max(new_t0, new_tn1)
+        if new_time < worst[0]:
+            processor_assignments[0] = (new_t0, best[1] - 1, best[2], best[-1])
+            processor_assignments[-1] = (new_tn1, worst[1] + 1, worst[2], worst[-1])
+            processor_assignments = sorted(processor_assignments)
+        else:
+            break
+
+    num_processors = [None for _ in seq_lengths]
+    for _, p, s, i in processor_assignments:
+        num_processors[i] = min(p, s // 128)
+
+    start_processors = [sum(num_processors[:i]) for i in range(len(num_processors))]
+    return num_processors, start_processors
+
 def init_arguments(seq_lengths: List[int], new_tokens: int, q_heads: int=16):
 
     B = len(seq_lengths)
@@ -39,30 +84,8 @@ def init_arguments(seq_lengths: List[int], new_tokens: int, q_heads: int=16):
     return Q, K_cache, V_cache, Lengths, Table
 
 def create_thundergqa_arguments(seq_lengths, new_tokens, q_heads = 16):
-    # Processor assignment heuristic: assign processors proportionally to sequence lengths.
-    t0 = time.time()
-    processor_assignments = [max(math.floor(s / sum(seq_lengths) * NUM_PROCESSORS), 1) for s in seq_lengths]
-    while sum(processor_assignments) < NUM_PROCESSORS:
-        min_idx = processor_assignments.index(max(processor_assignments))
-        processor_assignments[min_idx] += 1
-    new_tokens_for_estimate = new_tokens if q_heads == 16 else new_tokens // 2
-    processor_assignments = sorted([(estimate_schedule_length(p, new_tokens_for_estimate, s), p, s, i) for i, (p, s) in enumerate(zip(processor_assignments, seq_lengths))])
-    while len(seq_lengths) > 1:
-        best, worst = processor_assignments[0], processor_assignments[-1]
-        if best[1]-1 == 0: break
-        new_t0, new_tn1 = estimate_schedule_length(best[1]-1, new_tokens_for_estimate, best[2]), estimate_schedule_length(worst[1]+1, new_tokens_for_estimate, worst[2])
-        new_time = max(new_t0, new_tn1)
-        if new_time < worst[0]:
-            processor_assignments[0] = (new_t0, best[1]-1, best[2], best[-1])
-            processor_assignments[-1] = (new_tn1, worst[1]+1, worst[2], worst[-1])
-            processor_assignments = sorted(processor_assignments)
-        else:
-            break
-    num_processors = [None for _ in seq_lengths]
-    for _, p, s, i in processor_assignments:
-        num_processors[i] = min(p, s//128)
-    # Create schedule
-    start_processors = [sum(num_processors[:i]) for i in range(len(num_processors))]
+    t0 = time.perf_counter()
+    num_processors, start_processors = _build_schedule_components(seq_lengths, new_tokens, q_heads)
     scheduled_tasks = []
     partial_uid, reduction_uid = 0, NUM_PROCESSORS
     for batch_id, (seq_l, start_p, num_p) in enumerate(zip(seq_lengths, start_processors, num_processors)):
@@ -70,13 +93,92 @@ def create_thundergqa_arguments(seq_lengths, new_tokens, q_heads = 16):
             list(range(start_p, start_p + num_p)), batch_id, seq_l, list(range(new_tokens)), partial_uid, reduction_uid, q_heads
         )
         scheduled_tasks.extend(new_tasks)
-    t1 = time.time()
+    t1 = time.perf_counter()
     print(f'Time taken to create schedule: {(t1-t0)*1000} ms')
     Instructions, O_scratch, Lvec_scratch, Semaphore, Timings = create_arguments_from_task_schedule(
         scheduled_tasks, new_tokens, num_processors=NUM_PROCESSORS, enable_timings=ENABLE_TIMINGS, q_heads=q_heads
     )
     # visualize_schedule(scheduled_tasks, NUM_PROCESSORS)
     return Instructions, O_scratch, Lvec_scratch, Semaphore, Timings
+
+
+def profile_schedule_overhead(seq_lengths, new_tokens, q_heads=16, repeats=50, kernel_iters=100):
+    phase_samples = {
+        "assignment_ms": [],
+        "task_build_ms": [],
+        "pack_args_ms": [],
+        "total_schedule_ms": [],
+    }
+    last_artifacts = None
+
+    for _ in range(repeats):
+        (num_processors, start_processors), assignment_ms = _time_ms(
+            lambda: _build_schedule_components(seq_lengths, new_tokens, q_heads)
+        )
+
+        def build_tasks():
+            scheduled_tasks = []
+            partial_uid, reduction_uid = 0, NUM_PROCESSORS
+            for batch_id, (seq_l, start_p, num_p) in enumerate(zip(seq_lengths, start_processors, num_processors)):
+                new_tasks, partial_uid, reduction_uid = backward_schedule(
+                    list(range(start_p, start_p + num_p)),
+                    batch_id,
+                    seq_l,
+                    list(range(new_tokens)),
+                    partial_uid,
+                    reduction_uid,
+                    q_heads,
+                )
+                scheduled_tasks.extend(new_tasks)
+            return scheduled_tasks
+
+        scheduled_tasks, task_build_ms = _time_ms(build_tasks)
+        artifacts, pack_args_ms = _time_ms(
+            lambda: create_arguments_from_task_schedule(
+                scheduled_tasks,
+                new_tokens,
+                num_processors=NUM_PROCESSORS,
+                enable_timings=ENABLE_TIMINGS,
+                q_heads=q_heads,
+            )
+        )
+
+        phase_samples["assignment_ms"].append(assignment_ms)
+        phase_samples["task_build_ms"].append(task_build_ms)
+        phase_samples["pack_args_ms"].append(pack_args_ms)
+        phase_samples["total_schedule_ms"].append(assignment_ms + task_build_ms + pack_args_ms)
+        last_artifacts = artifacts
+
+    summary = {}
+    for key, values in phase_samples.items():
+        summary[key] = {
+            "mean": statistics.mean(values),
+            "median": statistics.median(values),
+            "min": min(values),
+            "max": max(values),
+        }
+
+    Q, K_cache, V_cache, Lengths, Table = init_arguments(seq_lengths, new_tokens, q_heads)
+    Instructions, O_scratch, Lvec_scratch, Semaphore, Timings = last_artifacts
+    kernel_ms = profile_thundergqa(
+        Q, K_cache, V_cache, Lengths, Table, Instructions, O_scratch, Lvec_scratch, Semaphore, Timings, ITERS=kernel_iters
+    ) * 1000.0
+    total_schedule_ms = summary["total_schedule_ms"]["mean"]
+
+    print("\nScheduling overhead profile")
+    print(f"  seq_lengths={seq_lengths} new_tokens={new_tokens} q_heads={q_heads}")
+    print(f"  repeats={repeats} kernel_iters={kernel_iters}")
+    for key in ("assignment_ms", "task_build_ms", "pack_args_ms", "total_schedule_ms"):
+        stats = summary[key]
+        print(
+            f"  {key}: mean={stats['mean']:.3f} ms median={stats['median']:.3f} ms "
+            f"min={stats['min']:.3f} ms max={stats['max']:.3f} ms"
+        )
+    print(f"  kernel_ms_per_iter: {kernel_ms:.3f} ms")
+    print(f"  schedule/kernel ratio: {total_schedule_ms / kernel_ms:.3f}x")
+    print(f"  schedule share of one decode iter: {100.0 * total_schedule_ms / (total_schedule_ms + kernel_ms):.2f}%")
+
+    return summary, kernel_ms
 
 def run_thundergqa(Q, K_cache, V_cache, Lengths, Table, Instructions, O_scratch, Lvec_scratch, Semaphore, Timings, tic=None):
     q_heads = Q.shape[2]
@@ -154,9 +256,32 @@ def main(seq_lengths, new_tokens, q_heads=16):
 
     # save_gantt_chart(Timings, Instructions, name='new')
 
+
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--profile-schedule", action="store_true", help="Profile CPU-side schedule construction overhead.")
+    parser.add_argument("--seq-lengths", type=int, nargs="+", help="Sequence lengths for a single run.")
+    parser.add_argument("--new-tokens", type=int, default=4, help="Number of query tokens.")
+    parser.add_argument("--q-heads", type=int, default=8, help="Number of query heads.")
+    parser.add_argument("--repeats", type=int, default=50, help="Number of schedule profiling repeats.")
+    parser.add_argument("--kernel-iters", type=int, default=100, help="Number of kernel iterations for runtime comparison.")
+    return parser.parse_args()
+
 if __name__ == "__main__":
-    main([4641,45118,1730,1696], 4, 8)
-    main([65536], 1, 8)
-    main([871,568,711,329,617,1015,348,978,543,837,650,1020,924,679,560,497,650,406,381,423,511,423,569,943,645,820,829,883,937,765,711,847,722,546,519,279,516,315,664,845,850,546,670,871,527,329,446,764,582,1011,453,655,532,985,1019,810,317,305,949,317,669,768,530,349], 4, 8)
-    main([512]*64, 2, 8)
-    main([4096]*132, 4, 8)
+    args = parse_args()
+    if args.profile_schedule:
+        if args.seq_lengths is None:
+            raise ValueError("--seq-lengths is required with --profile-schedule")
+        profile_schedule_overhead(
+            sorted(args.seq_lengths),
+            args.new_tokens,
+            args.q_heads,
+            repeats=args.repeats,
+            kernel_iters=args.kernel_iters,
+        )
+    else:
+        main([4641,45118,1730,1696], 4, 8)
+        main([65536], 1, 8)
+        main([871,568,711,329,617,1015,348,978,543,837,650,1020,924,679,560,497,650,406,381,423,511,423,569,943,645,820,829,883,937,765,711,847,722,546,519,279,516,315,664,845,850,546,670,871,527,329,446,764,582,1011,453,655,532,985,1019,810,317,305,949,317,669,768,530,349], 4, 8)
+        main([512]*64, 2, 8)
+        main([4096]*132, 4, 8)
